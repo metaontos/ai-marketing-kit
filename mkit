@@ -557,14 +557,19 @@ cmd_status() {
   say "Инстанс: $(yaml_get "$I/mkit.yaml" name)  рынок: $(yaml_get "$I/mkit.yaml" market)  ниша: $(yaml_get "$I/mkit.yaml" niche)  стадия: $(yaml_get "$I/mkit.yaml" stage)  kit: $(yaml_get "$I/mkit.yaml" kit_version)"
   np=0; for d in "$I"/products/*/; do [ "$(basename "$d")" = "_template" ] || np=$((np+1)); done
   say "Продуктов: $np"
+  is_ent=0; conn=0; exch_ok="ok"; exch_out=""
   if connected "$I"; then
+    is_ent=1
     if [ -f "$I/enterprise-context/business.json" ]; then
       say "Источник: Enterprise Kit. BusinessContext принят."
     else
       say "Источник: Enterprise Kit. Ожидается BusinessContext. Не заполняйте бизнес-модель в маркетинге."
     fi
     if [ -f "$I/integrations/enterprise/connection.local.json" ]; then
-      exchange status || warn "Не удалось проверить пакеты Enterprise Kit"
+      conn=1
+      if exch_out="$(exchange status)"; then exch_ok="ok"; else exch_ok="fail"; fi
+      [ -z "$exch_out" ] || say "$exch_out"
+      [ "$exch_ok" = "ok" ] || warn "Не удалось проверить пакеты Enterprise Kit"
     else
       say "Нет связи с Enterprise Kit. Из папки предприятия выполните: ./ekit connect \"$I\" --mkit \"$KIT_DIR/mkit\""
     fi
@@ -593,7 +598,7 @@ cmd_status() {
 
   # --- очередь задач ---
   today="$(date +%Y-%m-%d)"
-  t_todo=0; t_doing=0; t_review=0; t_blocked=0; t_done=0; t_cancel=0
+  t_todo=0; t_doing=0; t_review=0; t_blocked=0; t_done=0; t_cancel=0; t_late=0
   seen=""; opens=""; dups=""
   for c in "$I"/tasks/*.md "$I"/products/*/tasks/*.md; do
     [ -f "$c" ] || continue
@@ -632,6 +637,9 @@ cmd_status() {
         else
           due_disp="?"
         fi
+        case "$st" in
+          todo|doing) case "$due_disp" in *"(просрочено)") t_late=$((t_late+1)) ;; esac ;;
+        esac
         opens="$opens
 $due_key|$pr_key|$tid|$st|$role|$due_disp|$prod" ;;
     esac
@@ -650,6 +658,55 @@ $due_key|$pr_key|$tid|$st|$role|$due_disp|$prod" ;;
   if [ -n "$last" ]; then say "Последний отчёт: ${last#$I/}"; else say "Отчётов пока нет."; fi
   todo="$(grep -rl '<[^>]*>' "$I/business" 2>/dev/null | wc -l | tr -d ' ')"
   say "Файлов business/ с незаполненными полями <...>: $todo"
+
+  # --- следующий шаг владельца: первое подходящее правило ---
+  step=""
+  if [ "$step" = "" ] && [ "$is_ent" = "1" ]; then
+    if [ "$conn" = "0" ]; then
+      step="Свяжите kit с предприятием: из папки предприятия выполните ./ekit connect"
+    elif [ "$exch_ok" = "fail" ]; then
+      step="Устраните ошибку связи с Enterprise Kit"
+    elif [[ "$exch_out" == *"есть новые условия"* ]]; then
+      step="Проверьте новые условия: ./mkit import enterprise --review"
+    elif [ ! -f "$I/enterprise-context/business.json" ]; then
+      step="Из папки предприятия выполните: ./ekit export marketing --business"
+    else
+      n_stale="$(printf '%s\n' "$exch_out" | awk '/^  /{n++} END{print n+0}')"
+      if [ "$n_stale" -gt 0 ]; then
+        step="Есть карточки прежней версии условий: перепроверьте их ($n_stale)"
+      fi
+    fi
+  fi
+  if [ "$step" = "" ] && [ "$pend" -gt 0 ]; then
+    step="Рассмотрите карточки одобрений ($pend): inbox/approvals/"
+  fi
+  if [ "$step" = "" ] && [ "$t_review" -gt 0 ]; then
+    step="Проверьте результат задач на проверке ($t_review)"
+  fi
+  if [ "$step" = "" ] && [ "$appr" -gt 0 ]; then
+    step="Исполните одобренные карточки и отметьте done ($appr)"
+  fi
+  if [ "$step" = "" ] && [ "$t_blocked" -gt 0 ]; then
+    step="Снимите блокировку с задач ($t_blocked)"
+  fi
+  if [ "$step" = "" ] && [ "$t_late" -gt 0 ]; then
+    step="Разберите просроченные задачи ($t_late)"
+  fi
+  if [ "$step" = "" ] && [ $((t_todo + t_doing)) -gt 0 ]; then
+    first_id="$(printf '%s\n' "$opens" | sed '/^$/d' | sort | awk -F'|' '!n && ($4=="todo" || $4=="doing") {print $3; n=1}')"
+    step="Займитесь задачей $first_id"
+  fi
+  if [ "$step" = "" ] && [ "$is_ent" = "0" ] && grep -q '<[^>]*>' "$I/business/BUSINESS.md" 2>/dev/null; then
+    step="Заполните business/BUSINESS.md: навык product-intake"
+  fi
+  if [ "$step" = "" ] && [ "$np" -eq 0 ]; then
+    step="Добавьте продукт: mkit new-product <slug>"
+  fi
+  if [ "$step" = "" ] && [ -z "$last" ]; then
+    step="Соберите недельный отчёт: навык weekly-report"
+  fi
+  [ -n "$step" ] || step="обязательных дел нет"
+  say "Следующий шаг: $step"
 }
 
 # --- approvals-bot ---------------------------------------------------------
