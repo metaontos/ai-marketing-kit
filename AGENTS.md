@@ -29,6 +29,7 @@
 
 ~~~sh
 python3 -B tests/test_docs.py
+python3 -B tests/test_bike_service.py
 python3 -B tools/test_mkit_init.py
 python3 -B tools/test_install_skills.py
 python3 -B tools/test_tg_approvals_bot.py

@@ -246,9 +246,18 @@ cmd_init() (
   say "Лицензия шаблонов Kit: .agents/licenses/ai-marketing-kit/README.md"
   say ""
   say "Дальше:"
-  say "  cd \"$dir\""
-  say "  \"$KIT_DIR/mkit\" sync trae"
-  say "  откройте папку в TRAE, включите AGENTS.md в контекст и начните с навыка product-intake"
+  if [ "$authority" = enterprise ]; then
+    say "  из папки предприятия: ./ekit connect \"$dir\" --mkit \"$KIT_DIR/mkit\""
+    say "  там же передайте условия: ./ekit export marketing --business"
+    say "  cd \"$dir\""
+    say "  ./mkit import enterprise --review"
+    say "  ./mkit sync trae"
+    say "  после приёма условий бизнеса и продукта: ./mkit new-product <slug>"
+  else
+    say "  cd \"$dir\""
+    say "  \"$KIT_DIR/mkit\" sync trae"
+    say "  откройте папку в TRAE, включите AGENTS.md в контекст и начните с навыка product-intake"
+  fi
 )
 
 # --- new-product -----------------------------------------------------------
@@ -268,7 +277,7 @@ cmd_new_product() {
   find "$I/products/$slug" -name '*.md' | while read -r f; do
     replace_in_file "$f" "<название>" "$title"
     replace_in_file "$f" "<продукт>" "$title"
-    replace_in_file "$f" "slug: <slug>" "slug: $slug"
+    replace_in_file "$f" "<slug>" "$slug"
   done
   say "Создан products/$slug. Дальше: навык product-intake для продукта «${title}» и сценарий playbooks/new-product.md"
 }
@@ -553,6 +562,11 @@ cmd_status() {
       say "Источник: Enterprise Kit. BusinessContext принят."
     else
       say "Источник: Enterprise Kit. Ожидается BusinessContext. Не заполняйте бизнес-модель в маркетинге."
+    fi
+    if [ -f "$I/integrations/enterprise/connection.local.json" ]; then
+      exchange status || warn "Не удалось проверить пакеты Enterprise Kit"
+    else
+      say "Нет связи с Enterprise Kit. Из папки предприятия выполните: ./ekit connect \"$I\" --mkit \"$KIT_DIR/mkit\""
     fi
   else
     say "Источник: standalone (локальные карточки)."
