@@ -1,0 +1,16 @@
+# Параметры инстанса ai-marketing-kit
+name: "{{NAME}}"
+slug: "{{SLUG}}"
+mode: {{MODE}}            # line | single
+market: {{MARKET}}        # ru | global
+niche: {{NICHE}}          # wellness | none | ...
+lang: {{LANG}}
+kit_version: "{{KIT_VERSION}}"
+created: {{DATE}}
+stage: 0                  # стадия зрелости 0–4, см. METHODOLOGY.md
+runtime: trae             # локальный рантайм по умолчанию (trae | opencode | claude | orca); sync не перезаписывает
+models:                   # примеры; проверьте актуальные имена моделей у поставщика
+  strong: polza/anthropic/claude-sonnet-5.5
+  medium: polza/<средняя модель>     # выберите в каталоге поставщика
+  cheap: polza/deepseek/deepseek-v4-flash
+  local: ollama/qwen3:8b

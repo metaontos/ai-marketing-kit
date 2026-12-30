@@ -1,0 +1,19 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "model": "polza/anthropic/claude-sonnet-5.5",
+  "small_model": "polza/deepseek/deepseek-v4-flash",
+  "provider": {
+    "polza": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Polza",
+      "options": {
+        "baseURL": "https://polza.ai/api/v1",
+        "apiKey": "{env:POLZA_API_KEY}"
+      },
+      "models": {
+        "anthropic/claude-sonnet-5.5": {},
+        "deepseek/deepseek-v4-flash": {}
+      }
+    }
+  }
+}

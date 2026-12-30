@@ -1,0 +1,117 @@
+# ai-marketing-kit, профиль M. Запуск по профилям:
+#   docker compose --profile gateway up -d      LiteLLM  :4000
+#   docker compose --profile analytics up -d    Umami    :3000
+#   docker compose --profile email up -d        listmonk :9000
+#   docker compose --profile agents up -d       Paperclip :3100
+# Порты слушают ${BIND_ADDR:-127.0.0.1}. Postiz, Twenty, Activepieces ставятся по их официальным compose-файлам (см. docs/04-deployment.md).
+# После проверки зафиксируйте версии образов вместо latest.
+
+name: mkit
+
+services:
+  litellm:
+    profiles: [gateway]
+    image: ghcr.io/berriai/litellm:main-stable
+    command: ["--config", "/app/config.yaml", "--port", "4000"]
+    env_file: .env
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY}
+    volumes:
+      - ./litellm.config.yaml:/app/config.yaml:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:4000:4000"
+    restart: unless-stopped
+
+  umami-db:
+    profiles: [analytics]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: umami
+      POSTGRES_USER: umami
+      POSTGRES_PASSWORD: ${UMAMI_DB_PASSWORD}
+    volumes:
+      - umami-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U umami -d umami"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  umami:
+    profiles: [analytics]
+    image: ghcr.io/umami-software/umami:postgresql-latest
+    environment:
+      DATABASE_URL: postgresql://umami:${UMAMI_DB_PASSWORD}@umami-db:5432/umami
+      APP_SECRET: ${UMAMI_APP_SECRET}
+    depends_on:
+      umami-db:
+        condition: service_healthy
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:3000:3000"
+    restart: unless-stopped
+
+  listmonk-db:
+    profiles: [email]
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: listmonk
+      POSTGRES_USER: listmonk
+      POSTGRES_PASSWORD: ${LISTMONK_DB_PASSWORD}
+    volumes:
+      - listmonk-db:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U listmonk -d listmonk"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    restart: unless-stopped
+
+  listmonk:
+    profiles: [email]
+    image: listmonk/listmonk:latest
+    command: [sh, -c, "./listmonk --install --idempotent --yes --config '' && ./listmonk --upgrade --yes --config '' && ./listmonk --config ''"]
+    environment:
+      LISTMONK_app__address: 0.0.0.0:9000
+      LISTMONK_db__host: listmonk-db
+      LISTMONK_db__port: "5432"
+      LISTMONK_db__user: listmonk
+      LISTMONK_db__password: ${LISTMONK_DB_PASSWORD}
+      LISTMONK_db__database: listmonk
+      LISTMONK_db__ssl_mode: disable
+      LISTMONK_ADMIN_USER: ${LISTMONK_ADMIN_USER:-admin}
+      LISTMONK_ADMIN_PASSWORD: ${LISTMONK_ADMIN_PASSWORD}
+      TZ: ${TZ:-Europe/Moscow}
+    depends_on:
+      listmonk-db:
+        condition: service_healthy
+    volumes:
+      - listmonk-uploads:/listmonk/uploads
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:9000:9000"
+    restart: unless-stopped
+
+  paperclip:
+    profiles: [agents]
+    image: ghcr.io/paperclipai/paperclip:latest
+    env_file: .env
+    environment:
+      BETTER_AUTH_SECRET: ${BETTER_AUTH_SECRET}
+      PAPERCLIP_TOOL_ACTION_SIGNING_SECRET: ${PAPERCLIP_TOOL_ACTION_SIGNING_SECRET}
+      # opencode внутри Paperclip ходит в модели через шлюз LiteLLM
+      OPENAI_BASE_URL: http://litellm:4000/v1
+      OPENAI_API_KEY: ${LITELLM_MASTER_KEY}
+    volumes:
+      - paperclip-data:/paperclip   # путь данных и порт сверьте с docs.paperclip.ing/reference/deploy/docker
+      - ${INSTANCE_DIR:-../../workshop-marketing}:/workspace/instance
+    ports:
+      - "${BIND_ADDR:-127.0.0.1}:3100:3100"
+    restart: unless-stopped
+
+volumes:
+  umami-db:
+  listmonk-db:
+  listmonk-uploads:
+  paperclip-data:

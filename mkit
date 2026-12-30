@@ -1,0 +1,718 @@
+#!/usr/bin/env bash
+# mkit — CLI ai-marketing-kit. Совместим с bash 3.2 (macOS): без ассоциативных массивов и sed -i.
+set -eu
+
+KIT_VERSION="0.2.0"
+KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
+
+MS_REPO="https://github.com/coreyhaines31/marketingskills"
+# Ревизия просмотрена 2026-12-30. Порядок обновления: docs/external-skills.md
+MS_TAG="v2.14.66"
+MS_REV="47035bbd89c1b472dc54c011189d234d68e9c234"
+MS_SKILLS="product-marketing customer-research competitor-profiling marketing-psychology copywriting copy-editing ad-creative ads social emails content-strategy offers lead-magnets launch pricing onboarding paywalls aso marketing-plan marketing-ideas marketing-loops analytics attribution ab-testing cro ai-seo seo-audit video community-marketing referrals events conversion-tracking churn-prevention"
+
+say()  { printf '%s\n' "$*"; }
+warn() { printf 'ВНИМАНИЕ: %s\n' "$*" >&2; }
+die()  { printf 'ОШИБКА: %s\n' "$*" >&2; exit 1; }
+
+usage() {
+cat <<EOF
+mkit $KIT_VERSION — ai-marketing-kit
+
+Команды:
+  init <dir> [--authority standalone|enterprise] [--market ru|global] [--niche wellness|none] [--mode line|single] [--name "Имя"]
+                         создать проект в новой или пустой папке, не обновлять существующий
+  import enterprise --review | --accept P-ID Имя
+  export evidence|proposal файл.json [--dry-run]
+  new-product <slug> [--title "Название"]
+                         добавить продукт из шаблона (в папке инстанса)
+  sync <trae|opencode|claude>
+                         сгенерировать файлы рантайма из agents/ и навыков
+  install-skills [--dry-run] [--keep-local]
+                         установить закреплённую версию навыков marketingskills (MIT) в .agents/skills
+  context                собрать .agents/kit-context.md
+  status                 очередь одобрений и состояние инстанса
+  approvals-bot [--dry-run] [--spend-limit <₽>]
+                         запустить Telegram-бот одобрений поверх inbox/approvals/
+  doctor                 проверить окружение (и инстанс, если запущено в нём)
+  version                версия kit
+
+Команды кроме init выполняются в папке инстанса (или укажите MKIT_INSTANCE=<dir>).
+EOF
+}
+
+# --- утилиты ---------------------------------------------------------------
+
+# replace_in_file FILE FROM TO  — замена без sed -i, безопасная для / и &
+replace_in_file() {
+  f="$1"; from="$2"; to="$3"
+  [ -f "$f" ] || return 0
+  awk -v from="$from" -v to="$to" '
+    { out=""; s=$0
+      while ((i = index(s, from)) > 0) { out = out substr(s, 1, i-1) to; s = substr(s, i + length(from)) }
+      print out s }' "$f" > "$f.mkit.tmp" && mv "$f.mkit.tmp" "$f"
+}
+
+# fm FILE KEY — значение поля YAML-шапки (одна строка)
+fm() {
+  awk -v key="$2" '
+    NR==1 && $0=="---" { infm=1; next }
+    infm && $0=="---" { exit }
+    infm { p=index($0, ":"); if (p>0 && substr($0,1,p-1)==key) { v=substr($0,p+1); sub(/^[ \t]+/,"",v); if (v ~ /^".*"$/) { v=substr(v,2,length(v)-2); gsub(/\\"/,"\"",v) } print v; exit } }' "$1"
+}
+
+# fm_list FILE KEY — элементы списка [a, b] через пробел
+fm_list() {
+  fm "$1" "$2" | tr -d '[]' | tr ',' '\n' | sed 's/^ *//;s/ *$//' | grep -v '^$' | tr '\n' ' ' | sed 's/ $//'
+}
+
+# body FILE — тело после YAML-шапки
+body() {
+  awk 'NR==1 && $0=="---" {infm=1; next} infm && $0=="---" {infm=0; started=1; next} !infm {print}' "$1"
+}
+
+instance_dir() {
+  d="${MKIT_INSTANCE:-$(pwd)}"
+  [ -f "$d/mkit.yaml" ] || die "здесь нет mkit.yaml. Перейдите в папку инстанса или задайте MKIT_INSTANCE."
+  (cd "$d" && pwd)
+}
+
+yaml_get() { # yaml_get FILE KEY (верхний уровень)
+  awk -v key="$2" -F': *' '$1==key { v=$2; sub(/ *#.*/,"",v); gsub(/"/,"",v); print v; exit }' "$1"
+}
+
+copy_tree() { # copy_tree SRC DST — копировать содержимое, не перезаписывая существующие файлы
+  src="$1"; dst="$2"
+  [ -d "$src" ] || return 0
+  (cd "$src" && find . -type d) | while read -r d; do mkdir -p "$dst/$d"; done
+  (cd "$src" && find . -type f) | while read -r f; do
+    [ -e "$dst/$f" ] || cp "$src/$f" "$dst/$f"
+  done
+}
+
+overlay_tree() { # overlay_tree SRC DST — копировать с перезаписью (пакеты поверх шаблона)
+  src="$1"; dst="$2"
+  [ -d "$src" ] || return 0
+  (cd "$src" && find . -type d) | while read -r d; do mkdir -p "$dst/$d"; done
+  (cd "$src" && find . -type f) | while read -r f; do cp "$src/$f" "$dst/$f"; done
+}
+
+slugify() {
+  printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]\{1,\}/-/g;s/^-//;s/-$//'
+}
+
+# --- init ------------------------------------------------------------------
+
+check_init_dir() {
+  local target="$1" skip="${2:-.git}" entry tracked refs
+  [ ! -L "$target" ] || die "Папка проекта не должна быть символической ссылкой."
+  [ -e "$target" ] || return 0
+  [ -d "$target" ] || die "Путь занят файлом. Выберите новую папку."
+  if [ -e "$target/mkit.yaml" ] || [ -L "$target/mkit.yaml" ]; then
+    die "Проект уже существует. Для проверки выполните mkit status в папке проекта."
+  fi
+  # При повторной проверке пропускаем только собственную блокировку.
+  entry="$(find "$target" -mindepth 1 -maxdepth 1 ! -name .git ! -name "$skip" -print -quit)" ||
+    die "Не удалось проверить содержимое папки."
+  [ -z "$entry" ] || die "Папка не пуста. Выберите новую или пустую папку."
+  [ ! -L "$target/.git" ] || die "Ссылка .git не поддерживается."
+  if [ -e "$target/.git" ]; then
+    [ -d "$target/.git" ] || die "Путь .git занят файлом."
+    command -v git >/dev/null 2>&1 || die "Для проверки .git нужен Git."
+    # Разрешаем только пустой репозиторий после git init, без обновления индекса.
+    tracked="$(git --git-dir="$target/.git" ls-files --cached)" ||
+      die "Не удалось проверить индекс Git."
+    [ -z "$tracked" ] || die "В индексе Git есть файлы. Выберите новую папку."
+    git --git-dir="$target/.git" symbolic-ref -q HEAD >/dev/null ||
+      die "Не удалось подтвердить пустое состояние Git."
+    refs="$(git --git-dir="$target/.git" for-each-ref --count=1 --format='%(refname)')" ||
+      die "Не удалось проверить историю Git."
+    if [ -n "$refs" ]; then
+      die "В папке уже есть история Git. Выберите новую папку."
+    fi
+  fi
+}
+
+cmd_init() (
+  [ $# -ge 1 ] || die "укажите папку: mkit init <dir>"
+  dir="$1"; shift
+  [ -n "$dir" ] || die "Укажите непустой путь."
+  unset CDPATH
+  case "$dir" in /*) ;; *) dir="$PWD/$dir" ;; esac
+  while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+  [ -z "${GIT_DIR:-}${GIT_WORK_TREE:-}${GIT_INDEX_FILE:-}${GIT_COMMON_DIR:-}" ] ||
+    die "Запустите init вне контекста другого Git-репозитория (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE, GIT_COMMON_DIR)."
+  market="ru"; niche="none"; mode="line"; name=""; authority=standalone
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --market) market="$2"; shift 2 ;;
+      --authority) authority="$2"; shift 2 ;;
+      --niche)  niche="$2"; shift 2 ;;
+      --mode)   mode="$2"; shift 2 ;;
+      --name)   name="$2"; shift 2 ;;
+      *) die "неизвестный параметр: $1" ;;
+    esac
+  done
+  case "$mode" in line|single) ;; *) die "--mode: line или single" ;; esac
+  case "$authority" in standalone|enterprise) ;; *) die "--authority: standalone или enterprise" ;; esac
+  [ -d "$KIT_DIR/packs/market-$market" ] || die "нет пакета рынка packs/market-$market"
+  if [ "$niche" != "none" ]; then [ -d "$KIT_DIR/packs/niche-$niche" ] || die "нет пакета ниши packs/niche-$niche"; fi
+  for f in LICENSE NOTICE; do
+    [ -s "$KIT_DIR/$f" ] || die "в Kit нет файла $f. Восстановите полную копию Kit. Проект не создан."
+  done
+  check_init_dir "$dir"
+  [ -n "$name" ] || name="$(basename "$dir")"
+  slug="$(slugify "$(basename "$dir")")"
+  lang="ru"; [ "$market" = "ru" ] || lang="en"
+  today="$(date +%Y-%m-%d)"
+
+  mkdir -p "$dir"
+  dir="$(cd -P "$dir" && pwd -P)"
+  lock="$dir/.mkit-init.lock"
+  mkdir "$lock" || die "Не удалось занять папку для инициализации."
+  trap 'rmdir "$lock" || warn "Не удалось снять блокировку init"' EXIT
+  check_init_dir "$dir" .mkit-init.lock
+  T="$KIT_DIR/core/templates/project"
+
+  copy_tree "$T" "$dir"
+  mv "$dir/gitignore.tmpl" "$dir/.gitignore"
+  [ -f "$dir/gitattributes.tmpl" ] && mv "$dir/gitattributes.tmpl" "$dir/.gitattributes"
+  mv "$dir/mkit.yaml.tmpl" "$dir/mkit.yaml"
+
+  # условия передачи шаблонов Kit, отдельно от материалов владельца
+  cp "$KIT_DIR/LICENSE" "$KIT_DIR/NOTICE" "$dir/.agents/licenses/ai-marketing-kit/"
+  printf '\nLICENSE and this NOTICE were copied from AI Marketing Kit %s by mkit init on %s and apply to Kit materials only.\n' \
+    "$KIT_VERSION" "$today" >> "$dir/.agents/licenses/ai-marketing-kit/NOTICE"
+
+  # пакеты поверх шаблона
+  overlay_tree "$KIT_DIR/packs/market-$market/template" "$dir"
+  [ "$niche" = "none" ] || overlay_tree "$KIT_DIR/packs/niche-$niche/template" "$dir"
+  [ -f "$KIT_DIR/packs/market-$market/mcp.md" ] && cp "$KIT_DIR/packs/market-$market/mcp.md" "$dir/business/channels/mcp.md"
+
+  # роли, политики, сценарии, навыки, документация
+  mkdir -p "$dir/agents" "$dir/policies" "$dir/playbooks" "$dir/.agents/skills" "$dir/docs"
+  cp "$KIT_DIR"/core/agents/*.md "$dir/agents/"
+  cp "$KIT_DIR"/core/policies/*.md "$dir/policies/"
+  cp "$KIT_DIR"/core/playbooks/*.md "$dir/playbooks/"
+  cp -R "$KIT_DIR"/core/skills/* "$dir/.agents/skills/"
+  if [ -d "$KIT_DIR/packs/market-$market/skills" ]; then cp -R "$KIT_DIR/packs/market-$market/skills/"* "$dir/.agents/skills/" 2>/dev/null || true; fi
+  if [ "$niche" != "none" ] && [ -d "$KIT_DIR/packs/niche-$niche/skills" ]; then cp -R "$KIT_DIR/packs/niche-$niche/skills/"* "$dir/.agents/skills/" 2>/dev/null || true; fi
+  cp "$KIT_DIR/METHODOLOGY.md" "$dir/docs/METHODOLOGY.md"
+  cp "$KIT_DIR/docs/01-marketing-for-engineers.md" "$dir/docs/"
+  if [ -f "$KIT_DIR/packs/market-$market/env.example" ]; then cp "$KIT_DIR/packs/market-$market/env.example" "$dir/.env.example"; fi
+
+  # пути kit -> пути инстанса
+  find "$dir/agents" "$dir/policies" "$dir/playbooks" "$dir/.agents/skills" "$dir/business" "$dir/inbox" -name '*.md' | while read -r f; do
+    replace_in_file "$f" "core/policies/" "policies/"
+    replace_in_file "$f" "core/agents/" "agents/"
+    replace_in_file "$f" "core/skills/" ".agents/skills/"
+    replace_in_file "$f" "(см. METHODOLOGY.md" "(см. docs/METHODOLOGY.md"
+    replace_in_file "$f" "packs/market-ru/mcp.md" "business/channels/mcp.md"
+    replace_in_file "$f" "./mkit " "mkit "
+  done
+
+  for f in "$dir/AGENTS.md" "$dir/mkit.yaml" "$dir/.agents/licenses/ai-marketing-kit/README.md"; do
+    replace_in_file "$f" "{{NAME}}" "$name"
+    replace_in_file "$f" "{{SLUG}}" "$slug"
+    replace_in_file "$f" "{{MODE}}" "$mode"
+    replace_in_file "$f" "{{MARKET}}" "$market"
+    replace_in_file "$f" "{{NICHE}}" "$niche"
+    replace_in_file "$f" "{{LANG}}" "$lang"
+    replace_in_file "$f" "{{KIT_VERSION}}" "$KIT_VERSION"
+    replace_in_file "$f" "{{DATE}}" "$today"
+  done
+  printf '\nauthority: %s\n' "$authority" >> "$dir/mkit.yaml"
+  if [ "$authority" = enterprise ]; then
+    overlay_tree "$KIT_DIR/packs/authority-enterprise" "$dir"
+    chmod +x "$dir/mkit"
+    replace_in_file "$dir/business/limits.md" "| Доля маржи, которую готовы отдать на рекламу | 0.5 | Для навыка unit-economics |" "| Максимальный CAC | из ProductContext | Без max_cac не планировать расход |"
+    replace_in_file "$dir/.agents/skills/trend-radar/SKILL.md" "business/BUSINESS.md" "enterprise-context/business.json"
+    replace_in_file "$dir/AGENTS.md" '2. `business/BUSINESS.md` — миссия, продукты, лестница, цели.' '2. `enterprise-context/README.md` и принятые JSON: обязательны. При отсутствии сведений запроси пакет, не создавай свои условия.'
+  else
+    replace_in_file "$dir/business/BUSINESS.md" "<название>" "$name"
+  fi
+
+  # режим single: шаблон без лестницы не нужен, но файл оставляем
+  if [ "$authority" = standalone ] && [ "$mode" = "single" ]; then
+    replace_in_file "$dir/business/BUSINESS.md" "## Продукты и лестница продуктов" "## Продукт (режим single: лестница из одной ступени, остальные строки можно удалить)"
+  fi
+
+  if command -v git >/dev/null 2>&1 && [ ! -d "$dir/.git" ]; then
+    (cd "$dir" && git init -q && git add -A && git -c user.name=mkit -c user.email=mkit@localhost commit -qm "mkit init: $name (kit $KIT_VERSION)") || warn "git init не удался"
+  fi
+
+  say "Инстанс создан: $dir"
+  say "Рынок: $market, ниша: $niche, режим: $mode, имя: $name"
+  say "Лицензия шаблонов Kit: .agents/licenses/ai-marketing-kit/README.md"
+  say ""
+  say "Дальше:"
+  say "  cd \"$dir\""
+  say "  \"$KIT_DIR/mkit\" sync trae"
+  say "  откройте папку в TRAE, включите AGENTS.md в контекст и начните с навыка product-intake"
+)
+
+# --- new-product -----------------------------------------------------------
+
+cmd_new_product() {
+  [ $# -ge 1 ] || die "укажите slug: mkit new-product <slug> [--title \"Название\"]"
+  slug="$1"; shift; title="$slug"
+  while [ $# -gt 0 ]; do
+    case "$1" in --title) title="$2"; shift 2 ;; *) die "неизвестный параметр: $1" ;; esac
+  done
+  case "$slug" in *[!a-z0-9-]*|'') die "slug: только латиница в нижнем регистре, цифры и дефис" ;; esac
+  I="$(instance_dir)"
+  if connected "$I"; then exchange check-product "$slug"; fi
+  [ -d "$I/products/_template" ] || die "нет products/_template"
+  [ ! -e "$I/products/$slug" ] || die "продукт $slug уже существует"
+  cp -R "$I/products/_template" "$I/products/$slug"
+  find "$I/products/$slug" -name '*.md' | while read -r f; do
+    replace_in_file "$f" "<название>" "$title"
+    replace_in_file "$f" "<продукт>" "$title"
+    replace_in_file "$f" "slug: <slug>" "slug: $slug"
+  done
+  say "Создан products/$slug. Дальше: навык product-intake для продукта «${title}» и сценарий playbooks/new-product.md"
+}
+
+# --- sync ------------------------------------------------------------------
+
+model_for_tier() { # model_for_tier INSTANCE TIER
+  awk -v t="$2" '
+    /^models:/ {inm=1; next}
+    inm && /^[^ ]/ {inm=0}
+    inm { line=$0; sub(/^ +/,"",line); p=index(line,":"); if (substr(line,1,p-1)==t) { v=substr(line,p+1); sub(/#.*/,"",v); gsub(/^ +| +$/,"",v); print v; exit } }' "$1/mkit.yaml"
+}
+
+render_agent() { # render_agent SRC DST RUNTIME INSTANCE
+  src="$1"; dst="$2"; rt="$3"; I="$4"
+  n="$(fm "$src" name)"; d="$(fm "$src" description)"; title="$(fm "$src" title)"
+  tier="$(fm "$src" model_tier)"; aut="$(fm "$src" autonomy)"
+  mcp="$(fm_list "$src" mcp)"; skills="$(fm_list "$src" skills)"; writes="$(fm_list "$src" writes)"
+  {
+    echo "---"
+    echo "name: $n"
+    echo "description: \"$(printf '%s' "$d" | sed 's/"/\\"/g')\""
+    case "$rt" in
+      trae)
+        if [ -n "$mcp" ]; then echo "mcpServers: [$(printf '%s' "$mcp" | sed 's/ /, /g')]"; fi ;;
+      opencode)
+        echo "mode: subagent"
+        echo "model: mkit/$tier" ;;
+      claude) : ;;
+    esac
+    echo "---"
+    echo ""
+    echo "<!-- Сгенерировано mkit sync $rt из agents/$n.md. Правьте исходник и запускайте sync снова. -->"
+    echo ""
+    echo "Роль: $title. Уровень модели: $tier ($(model_for_tier "$I" "$tier")). Самостоятельность: $aut."
+    [ -n "$skills" ] && echo "Навыки: $(printf '%s' "$skills" | sed 's/ /, /g')."
+    [ -n "$mcp" ] && echo "MCP: $(printf '%s' "$mcp" | sed 's/ /, /g')."
+    [ -n "$writes" ] && echo "Пишет только в: $(printf '%s' "$writes" | sed 's/ /, /g')."
+    echo "Перед работой прочитай AGENTS.md и policies/."
+    body "$src"
+  } > "$dst"
+}
+
+cmd_sync() {
+  [ $# -ge 1 ] || die "укажите рантайм: trae | opencode | claude"
+  rt="$1"; I="$(instance_dir)"
+  case "$rt" in
+    trae)     out="$I/.trae/agents" ;;
+    opencode) out="$I/.opencode/agents" ;;
+    claude)   out="$I/.claude/agents" ;;
+    *) die "неизвестный рантайм: $rt" ;;
+  esac
+  mkdir -p "$out"
+  cnt=0
+  for a in "$I"/agents/*.md; do
+    [ -f "$a" ] || continue
+    n="$(fm "$a" name)"; [ -n "$n" ] || { warn "нет name в $a"; continue; }
+    render_agent "$a" "$out/$n.md" "$rt" "$I"
+    cnt=$((cnt+1))
+  done
+  case "$rt" in
+    trae)
+      mkdir -p "$I/.trae/rules"
+      cat > "$I/.trae/rules/mkit.md" <<'EOF'
+---
+alwaysApply: true
+---
+# Правило проекта ai-marketing-kit
+
+Перед любой задачей прочитай AGENTS.md, policies/autonomy.md, policies/approvals.md и policies/data-zones.md.
+Действия с внешним эффектом оформляй только карточкой в inbox/approvals/. Папку data/ не читай.
+Навыки проекта лежат в .agents/skills/, роли в .trae/agents/ (генерируются из agents/ командой mkit sync trae).
+EOF
+      ;;
+    claude)
+      mkdir -p "$I/.claude/skills"
+      cp -R "$I"/.agents/skills/* "$I/.claude/skills/" 2>/dev/null || true
+      [ -f "$I/CLAUDE.md" ] || printf '@AGENTS.md\n' > "$I/CLAUDE.md"
+      ;;
+  esac
+  # runtime в mkit.yaml не перезаписываем: разные участники команды могут работать
+  # с одним Git-инстансом из разных сред (например, TRAE и Orca/Claude) без конфликтов.
+  say "sync $rt: $cnt ролей в ${out#$I/}"
+}
+
+# --- install-skills --------------------------------------------------------
+
+# Git во временном хранилище: без хуков, фильтров и преобразования строк.
+ms_git() {
+  git --git-dir="$st/git" -c core.hooksPath=/dev/null -c core.attributesFile=/dev/null \
+    -c core.excludesFile=/dev/null -c core.autocrlf=false -c core.eol=lf -c core.fileMode=true "$@"
+}
+
+# ms_tree DIR — идентификатор содержимого папки, как его считает Git. Служебный .DS_Store не учитывается.
+ms_tree() (
+  export GIT_INDEX_FILE="$st/scan-index"
+  rm -f "$GIT_INDEX_FILE"
+  cd "$1" && ms_git --work-tree="$1" add -A -f -- . ':(exclude,glob)**/.DS_Store' 2>/dev/null &&
+    ms_git write-tree
+)
+
+# Откат по состоянию файлов: st/version исчезает только после полной установки.
+ms_cleanup() {
+  code=$?
+  trap - EXIT; trap '' INT TERM HUP
+  if [ -e "$st/version" ]; then
+    bad=0
+    for s in $plan; do
+      if [ -e "$st/old/$s" ]; then
+        rm -rf "$dst/$s" && mv "$st/old/$s" "$dst/$s" || bad=1
+      elif [ ! -e "$st/new/$s" ]; then
+        rm -rf "$dst/$s" || bad=1
+      fi
+    done
+    if [ -e "$st/old-license" ]; then cp "$st/old-license" "$lic" || bad=1
+    elif [ "$lic_state" = add ]; then rm -f "$lic" || bad=1; fi
+    if [ "$bad" = 1 ]; then
+      warn "откат не завершён. Прежние навыки лежат в $st/old. Верните их вручную, затем удалите $st."
+      exit 1
+    fi
+    warn "установка прервана, прежние навыки возвращены."
+  fi
+  rm -rf "$st"
+  exit "$code"
+}
+
+cmd_install_skills() (
+  dry=0; keep=0
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --dry-run) dry=1 ;;
+      --keep-local) keep=1 ;;
+      *) die "неизвестный параметр: $1" ;;
+    esac
+    shift
+  done
+  I="$(instance_dir)"
+  command -v git >/dev/null 2>&1 || die "нужен git"
+  unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE CDPATH
+  export GIT_TERMINAL_PROMPT=0
+  dst="$I/.agents/skills"; lic="$I/.agents/licenses/marketingskills/LICENSE"; ver="$I/.agents/marketingskills.version"
+  for p in "$I/.agents" "$dst" "$I/.agents/licenses" "$I/.agents/licenses/marketingskills" "$lic" "$ver"; do
+    [ ! -L "$p" ] || die "символическая ссылка не поддерживается: ${p#$I/}"
+  done
+  plan=""; lic_state=same
+  if [ "$dry" = 1 ]; then
+    st="$(mktemp -d)"
+  else
+    mkdir -p "$I/.agents"
+    st="$I/.agents/.mkit-install-skills"
+    mkdir "$st" 2>/dev/null || die "папка ${st#$I/} уже есть: идёт другая установка или прошлая оборвалась. Если других запусков нет, проверьте в ней old/ (прежние навыки) и удалите папку."
+  fi
+  trap ms_cleanup EXIT
+  trap 'exit 130' INT; trap 'exit 143' TERM HUP
+
+  say "Загружаю $MS_REPO, $MS_TAG (${MS_REV%????????????????????????????????}) ..."
+  git init -q --bare --template= "$st/git" || die "не удалось создать временное хранилище"
+  ms_git fetch -q --depth 1 --no-tags "$MS_REPO" "$MS_REV" || die "не удалось загрузить закреплённую ревизию. Проект не изменён."
+  [ "$(ms_git rev-parse FETCH_HEAD)" = "$MS_REV" ] || die "получена другая ревизия. Проект не изменён."
+
+  # Полная проверка источника до первого изменения.
+  mkdir "$st/new" "$st/old" "$st/up"
+  export GIT_INDEX_FILE="$st/source-index"
+  ms_git read-tree "$MS_REV" || die "не удалось прочитать ревизию"
+  for s in LICENSE $MS_SKILLS; do
+    p="skills/$s"; [ "$s" != LICENSE ] || p=LICENSE
+    list="$(ms_git ls-tree -r "$MS_REV" -- "$p")"
+    [ -n "$list" ] || die "в источнике нет $p. Проект не изменён."
+    ! printf '%s\n' "$list" | grep -qvE '^100(644|755) blob ' || die "в $p есть ссылка или вложенный репозиторий. Проект не изменён."
+    ms_git ls-files -z -- "$p" | (cd "$st/up" && ms_git --work-tree="$st/up" checkout-index -z --stdin) || die "не удалось извлечь $p"
+  done
+  unset GIT_INDEX_FILE
+  for s in $MS_SKILLS; do
+    [ -f "$st/up/skills/$s/SKILL.md" ] || die "нет skills/$s/SKILL.md. Проект не изменён."
+    [ "$(ms_tree "$st/up/skills/$s")" = "$(ms_git rev-parse "$MS_REV:skills/$s")" ] || die "содержимое $s не совпало с ревизией. Проект не изменён."
+    mv "$st/up/skills/$s" "$st/new/$s"
+  done
+
+  # Точка сравнения: ревизия прошлой установки. Без неё любое отличие считается правкой владельца.
+  base=""
+  if [ -f "$ver" ] && [ "$(sed -n 's/^repo: //p' "$ver")" = "$MS_REPO" ]; then
+    base="$(sed -n 's/^commit: //p' "$ver")"
+    if ! printf '%s\n' "$base" | grep -qE '^[0-9a-f]{40}$'; then base=""
+    elif [ "$base" != "$MS_REV" ] && ! ms_git fetch -q --depth 1 --no-tags "$MS_REPO" "$base" 2>/dev/null; then
+      warn "прошлая ревизия недоступна: отличия будут считаться вашими правками."; base=""
+    fi
+  fi
+
+  adds=0; upds=0; same=0; kept=""
+  for s in $MS_SKILLS; do
+    if [ ! -e "$dst/$s" ] && [ ! -L "$dst/$s" ]; then
+      plan="$plan $s"; adds=$((adds+1)); continue
+    fi
+    cur=""
+    if [ ! -L "$dst/$s" ] && [ -d "$dst/$s" ]; then cur="$(ms_tree "$dst/$s" || true)"; fi
+    if [ -n "$cur" ] && [ "$cur" = "$(ms_git rev-parse "$MS_REV:skills/$s")" ]; then same=$((same+1))
+    elif [ -n "$cur" ] && [ -n "$base" ] && [ "$cur" = "$(ms_git rev-parse -q --verify "$base:skills/$s" || true)" ]; then
+      plan="$plan $s"; upds=$((upds+1))
+    else kept="$kept $s"; fi
+  done
+  if [ ! -e "$lic" ]; then lic_state=add
+  elif ! cmp -s "$lic" "$st/up/LICENSE"; then
+    [ -n "$base" ] && [ "$(ms_git hash-object --no-filters "$lic")" = "$(ms_git rev-parse -q --verify "$base:LICENSE" || true)" ] ||
+      die "файл ${lic#$I/} изменён. Верните исходный текст или переместите его. Проект не изменён."
+    lic_state=update
+  fi
+
+  say "Новых: $adds, обновить: $upds, без изменений: $same."
+  if [ -n "$kept" ]; then
+    say "Отличаются от источника, возможно ваши правки:$kept"
+    if [ "$keep" = 0 ] && [ "$dry" = 0 ]; then
+      die "ничего не изменено. Переименуйте эти папки или повторите с --keep-local, чтобы оставить их и установить остальные."
+    fi
+  fi
+  if [ "$dry" = 1 ]; then say "Пробный запуск: проект не изменён."; exit 0; fi
+
+  { printf 'repo: %s\ntag: %s\ncommit: %s\nlicense: MIT, .agents/licenses/marketingskills/LICENSE\n' "$MS_REPO" "$MS_TAG" "$MS_REV"
+    [ -z "$kept" ] || printf 'kept-local:%s\n' "$kept"; } > "$st/version.tmp"
+  if [ -z "$plan" ] && [ "$lic_state" = same ] && [ -f "$ver" ] &&
+     [ "$(grep -v '^installed: ' "$ver")" = "$(cat "$st/version.tmp")" ]; then
+    say "Навыки уже установлены, изменений нет."; exit 0
+  fi
+  printf 'installed: %s\n' "$(date +%Y-%m-%d)" >> "$st/version.tmp"
+  [ "$lic_state" != update ] || cp "$lic" "$st/old-license"
+  mkdir -p "$dst" "$(dirname "$lic")"
+
+  mv "$st/version.tmp" "$st/version"   # отсюда действует откат
+  for s in $plan; do
+    if [ -e "$dst/$s" ]; then mv "$dst/$s" "$st/old/$s"; fi
+    mv "$st/new/$s" "$dst/$s"
+  done
+  [ "$lic_state" = same ] || cp "$st/up/LICENSE" "$lic"
+  mv "$st/version" "$ver"
+  say "Готово: $MS_TAG, commit $MS_REV. Лицензия: ${lic#$I/}"
+  say "Перед использованием просмотрите навыки: они попадут в контекст агентов. Скрипты из них запускайте только после чтения."
+)
+
+# --- context ---------------------------------------------------------------
+
+connected() {
+  case "$(yaml_get "$1/mkit.yaml" authority)" in
+    enterprise) return 0 ;;
+    standalone|"") [ ! -f "$1/integrations/enterprise/connection.local.json" ] || die "Конфликт источников контекста"; return 1 ;;
+    *) die "Неизвестный authority" ;;
+  esac
+}
+
+exchange() {
+  I="$(instance_dir)"
+  connected "$I" || die "Нужен режим --authority enterprise"
+  [ -f "$I/integrations/enterprise/connection.local.json" ] || die "Сначала выполните ekit connect"
+  python3 -B "$KIT_DIR/core/enterprise.py" "$I" "$@"
+}
+
+cmd_context() {
+  I="$(instance_dir)"; out="$I/.agents/kit-context.md"
+  if connected "$I"; then exchange context; return; fi
+  mkdir -p "$I/.agents"
+  {
+    echo "# Контекст маркетинга (собрано mkit context $(date +%Y-%m-%d), не править вручную)"
+    for f in business/BUSINESS.md business/limits.md business/brand/voice.md business/brand/claims-policy.md business/audience/personas.md business/audience/jtbd.md; do
+      if [ -f "$I/$f" ]; then echo; echo "## $f"; echo; cat "$I/$f"; fi
+    done
+    for d in "$I"/products/*/; do
+      n="$(basename "$d")"; [ "$n" = "_template" ] && continue
+      echo; echo "## Продукт: $n"
+      for f in PRODUCT.md offer.md; do [ -f "$d/$f" ] && { echo; cat "$d/$f"; }; done
+    done
+  } > "$out"
+  say "Обновлён ${out#$I/} ($(wc -l < "$out" | tr -d ' ') строк)"
+}
+
+# --- status ----------------------------------------------------------------
+
+cmd_status() {
+  I="$(instance_dir)"
+  say "Инстанс: $(yaml_get "$I/mkit.yaml" name)  рынок: $(yaml_get "$I/mkit.yaml" market)  ниша: $(yaml_get "$I/mkit.yaml" niche)  стадия: $(yaml_get "$I/mkit.yaml" stage)  kit: $(yaml_get "$I/mkit.yaml" kit_version)"
+  np=0; for d in "$I"/products/*/; do [ "$(basename "$d")" = "_template" ] || np=$((np+1)); done
+  say "Продуктов: $np"
+  if connected "$I"; then
+    if [ -f "$I/enterprise-context/business.json" ]; then
+      say "Источник: Enterprise Kit. BusinessContext принят."
+    else
+      say "Источник: Enterprise Kit. Ожидается BusinessContext. Не заполняйте бизнес-модель в маркетинге."
+    fi
+  else
+    say "Источник: standalone (локальные карточки)."
+  fi
+  say ""
+  pend=0; appr=0; rej=0; done_=0
+  list=""
+  for c in "$I"/inbox/approvals/*.md; do
+    [ -f "$c" ] || continue
+    case "$(basename "$c")" in README.md|log.md) continue ;; esac
+    st="$(fm "$c" status | sed 's/ *#.*//')"
+    case "$st" in
+      pending|"") pend=$((pend+1))
+        list="$list
+  [$(fm "$c" type | sed 's/ *#.*//')] $(basename "$c" .md)  срок: $(fm "$c" due | sed 's/ *#.*//')  риск: $(fm "$c" risk | sed 's/ *#.*//')  автор: $(fm "$c" author)" ;;
+      approved) appr=$((appr+1)) ;;
+      rejected) rej=$((rej+1)) ;;
+      done) done_=$((done_+1)) ;;
+    esac
+  done
+  say "Очередь одобрений: ждут $pend, одобрено $appr, отклонено $rej, выполнено $done_"
+  [ -z "$list" ] || say "Ждут решения:$list"
+  say ""
+
+  # --- очередь задач ---
+  today="$(date +%Y-%m-%d)"
+  t_todo=0; t_doing=0; t_review=0; t_blocked=0; t_done=0; t_cancel=0
+  seen=""; opens=""; dups=""
+  for c in "$I"/tasks/*.md "$I"/products/*/tasks/*.md; do
+    [ -f "$c" ] || continue
+    b="$(basename "$c")"; tid="${b%.md}"
+    case "$b" in README.md|_*) continue ;; esac
+    printf '%s' "$tid" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}-[a-z0-9]+(-[a-z0-9]+)*$' || continue
+    st="$(fm "$c" status | sed 's/ *#.*//')"
+    case "$st" in todo|doing|review|blocked|done|cancelled) ;; *) continue ;; esac
+    due="$(fm "$c" due | sed 's/ *#.*//')"
+    pr="$(fm "$c" priority | sed 's/ *#.*//')"
+    role="$(fm "$c" role | sed 's/ *#.*//')"
+    prod="$(fm "$c" product | sed 's/ *#.*//')"
+    case "$st" in
+      todo) t_todo=$((t_todo+1)) ;;
+      doing) t_doing=$((t_doing+1)) ;;
+      review) t_review=$((t_review+1)) ;;
+      blocked) t_blocked=$((t_blocked+1)) ;;
+      done) t_done=$((t_done+1)) ;;
+      cancelled) t_cancel=$((t_cancel+1)) ;;
+    esac
+    case "$seen" in
+      *"|$tid|"*) dups="$dups $tid" ;;
+      *) seen="$seen|$tid|" ;;
+    esac
+    case "$c" in
+      */products/*/tasks/*)
+        if [ "$prod" = business ]; then say "ВНИМАНИЕ: задача $tid с product: business лежит в products/<slug>/tasks/"; fi ;;
+    esac
+    case "$st" in
+      todo|doing|review|blocked)
+        due_key="$due"; [ -n "$due_key" ] || due_key="9999-99-99"
+        pr_key="$pr";   [ -n "$pr_key" ]   || pr_key="9"
+        if printf '%s' "$due" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$'; then
+          due_disp="$due"
+          if [[ "$due" < "$today" ]]; then due_disp="$due (просрочено)"; fi
+        else
+          due_disp="?"
+        fi
+        opens="$opens
+$due_key|$pr_key|$tid|$st|$role|$due_disp|$prod" ;;
+    esac
+  done
+  say "Очередь задач: ждут $t_todo, в работе $t_doing, на проверке $t_review, заблокированы $t_blocked, выполнены $t_done, отменены $t_cancel"
+  if [ -n "$opens" ]; then
+    say "Открытые задачи:"
+    printf '%s\n' "$opens" | sed '/^$/d' | sort | while IFS='|' read -r _dk _pk tid st role due_disp prod; do
+      say "  [$st] $tid  роль: $role  срок: $due_disp  продукт: $prod"
+    done
+  fi
+  for d in $dups; do say "ВНИМАНИЕ: повтор id $d"; done
+
+  say ""
+  last="$(ls -1t "$I"/output/reports/*.md 2>/dev/null | while read -r f; do case "$(basename "$f")" in (_*) ;; (*) printf '%s\n' "$f"; break ;; esac; done)"
+  if [ -n "$last" ]; then say "Последний отчёт: ${last#$I/}"; else say "Отчётов пока нет."; fi
+  todo="$(grep -rl '<[^>]*>' "$I/business" 2>/dev/null | wc -l | tr -d ' ')"
+  say "Файлов business/ с незаполненными полями <...>: $todo"
+}
+
+# --- approvals-bot ---------------------------------------------------------
+
+cmd_approvals_bot() {
+  I="$(instance_dir)"
+  bot_script="$KIT_DIR/tools/tg_approvals_bot.py"
+  [ -f "$bot_script" ] || die "не найден $bot_script"
+  py=""
+  for cand in python3 python; do
+    if command -v "$cand" >/dev/null 2>&1 && "$cand" -c 'import sys' >/dev/null 2>&1; then
+      py="$cand"
+      break
+    fi
+  done
+  [ -n "$py" ] || die "нужен python3 для запуска approvals-bot"
+  proj_name="${PROJECT_NAME:-$(yaml_get "$I/mkit.yaml" name)}"
+  [ -n "$proj_name" ] || proj_name="Marketing Kit"
+  APPROVALS_DIR="$I/inbox/approvals" PROJECT_NAME="$proj_name" \
+    exec "$py" "$bot_script" --approvals-dir "$I/inbox/approvals" --project-name "$proj_name" "$@"
+}
+
+# --- doctor ----------------------------------------------------------------
+
+check() { # check NAME REQUIRED(1/0) HINT
+  if command -v "$1" >/dev/null 2>&1; then say "  ок      $1"
+  elif [ "$2" = "1" ]; then say "  НЕТ     $1  — $3"; fail=1
+  else say "  нет     $1  — $3 (необязательно)"; fi
+}
+
+cmd_doctor() {
+  fail=0
+  say "Окружение:"
+  say "  bash    $BASH_VERSION"
+  check git 1 "нужен для инстансов и install-skills"
+  check awk 1 "входит в систему"
+  check npx 0 "нужен для MCP-серверов (Node.js)"
+  check docker 0 "нужен для профиля M"
+  check python3 0 "нужен для утилит kit"
+  check ollama 0 "локальная модель для красной зоны данных"
+  check opencode 0 "рантайм профиля M"
+  d="${MKIT_INSTANCE:-$(pwd)}"
+  if [ -f "$d/mkit.yaml" ]; then
+    say ""
+    say "Инстанс $d:"
+    for f in AGENTS.md mkit.yaml business/BUSINESS.md business/limits.md business/brand/voice.md business/brand/claims-policy.md business/legal/compliance-checklist.md products/_template/PRODUCT.md inbox/approvals; do
+      if [ -e "$d/$f" ]; then say "  ок      $f"; else say "  НЕТ     $f"; fail=1; fi
+    done
+    na="$(ls "$d"/agents/*.md 2>/dev/null | wc -l | tr -d ' ')"
+    ns="$(ls -d "$d"/.agents/skills/*/ 2>/dev/null | wc -l | tr -d ' ')"
+    say "  ролей: $na, навыков: $ns"
+    for f in LICENSE NOTICE; do
+      [ -s "$d/.agents/licenses/ai-marketing-kit/$f" ] || say "  подсказка: нет .agents/licenses/ai-marketing-kit/$f. Скопируйте его из корня Kit перед передачей проекта"
+    done
+    [ -d "$d/.trae/agents" ] || say "  подсказка: запустите mkit sync trae"
+    if [ -d "$d/.git" ] && (cd "$d" && git ls-files --error-unmatch .env >/dev/null 2>&1); then say "  ОПАСНО  .env в Git"; fail=1; fi
+    if [ -d "$d/.git" ] && [ -n "$(cd "$d" && git ls-files data | grep -v '^data/.gitkeep$' || true)" ]; then say "  ОПАСНО  файлы data/ в Git (красная зона)"; fail=1; fi
+  fi
+  say ""
+  if [ "$fail" = "0" ]; then say "Всё в порядке."; else say "Есть проблемы, см. выше."; return 1; fi
+}
+
+# --- main ------------------------------------------------------------------
+
+[ $# -ge 1 ] || { usage; exit 0; }
+c="$1"; shift
+case "$c" in
+  init) cmd_init "$@" ;;
+  new-product) cmd_new_product "$@" ;;
+  sync) cmd_sync "$@" ;;
+  install-skills) cmd_install_skills "$@" ;;
+  context) cmd_context "$@" ;;
+  import|export) exchange "$c" "$@" ;;
+  status) cmd_status "$@" ;;
+  approvals-bot) cmd_approvals_bot "$@" ;;
+  doctor) cmd_doctor "$@" ;;
+  version|--version|-v) say "$KIT_VERSION" ;;
+  help|-h|--help) usage ;;
+  *) usage; die "неизвестная команда: $c" ;;
+esac

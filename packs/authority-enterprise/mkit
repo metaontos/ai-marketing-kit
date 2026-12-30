@@ -1,0 +1,14 @@
+#!/usr/bin/env python3
+"""Forward to the installed Marketing Kit, never to an enterprise agent."""
+import json
+import os
+from pathlib import Path
+import sys
+
+root = Path(__file__).resolve().parent
+cfg = root / "integrations/enterprise/connection.local.json"
+if not cfg.exists():
+    sys.exit("Сначала выполните ekit connect из инстанса предприятия")
+cli = json.loads(cfg.read_text())["mkit"]
+os.environ["MKIT_INSTANCE"] = str(root)
+os.execv(cli, [cli, *sys.argv[1:]])

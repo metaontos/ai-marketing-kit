@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "direct-ro": {
+      "url": "https://mcp.askads.ru/mcp"
+    },
+    "metrica-ro": {
+      "command": "npx",
+      "args": ["-y", "mcp-yandex-metrica@latest"],
+      "env": { "ASKADS_TELEMETRY": "0" }
+    },
+    "wordstat": {
+      "command": "npx",
+      "args": ["-y", "mcp-yandex-wordstat@latest"],
+      "env": {
+        "WORDSTAT_API_KEY": "<из .env>",
+        "WORDSTAT_FOLDER_ID": "<из .env>",
+        "ASKADS_TELEMETRY": "0"
+      }
+    }
+  }
+}
