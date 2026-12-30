@@ -2,7 +2,7 @@
 # mkit — CLI ai-marketing-kit. Совместим с bash 3.2 (macOS): без ассоциативных массивов и sed -i.
 set -eu
 
-KIT_VERSION="0.2.0"
+KIT_VERSION="0.2.0-rc.1"
 KIT_DIR="$(cd "$(dirname "$0")" && pwd)"
 
 MS_REPO="https://github.com/coreyhaines31/marketingskills"
